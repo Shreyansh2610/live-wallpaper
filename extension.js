@@ -35,7 +35,7 @@ class LiveWallpaperIndicator extends PanelMenu.Button {
         const screensaverItem = new PopupMenu.PopupMenuItem('Start Screensaver Now');
         screensaverItem.connect('activate', () => {
             this.menu.close();
-            this._manager.startScreensaver();
+            this._manager.startScreensaver({manual: true});
         });
         this.menu.addMenuItem(screensaverItem);
 

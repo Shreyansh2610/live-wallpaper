@@ -300,7 +300,8 @@ class VideoWorker {
                 const errText = err?.message || 'Unknown GStreamer error';
                 console.error(`[LiveVideoWallpaper Worker] GStreamer error: ${errText} (${debug})`);
                 this._sendError(errText);
-                this._stop();
+                // Exit so the next play() picks up newly installed GStreamer plugins
+                this._quit();
                 return;
             }
             msg = this._bus.pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR);

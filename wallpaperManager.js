@@ -32,8 +32,10 @@ export class WallpaperManager {
         this._screensaverGrab = null;
         this._screensaverArmed = false;
         this._screensaverArmId = 0;
+        this._pendingScreensaver = false;
 
         this._manualPaused = false;
+        this._hasPlaybackError = false;
         this._lockRetryId = 0;
         this._raiseIdleId = 0;
         this._idleWatchId = 0;
@@ -106,9 +108,19 @@ export class WallpaperManager {
         }
         if (this._lockGroup)
             this._lockGroup.visible = hasFrame && this._settings.get_boolean('enable-lockscreen');
+
+        if (hasFrame) {
+            this._hasPlaybackError = false;
+            if (this._pendingScreensaver) {
+                this._pendingScreensaver = false;
+                this._showScreensaverOverlay();
+            }
+        }
     }
 
     onPlaybackError(message) {
+        this._hasPlaybackError = true;
+        this._pendingScreensaver = false;
         if (this._screensaverGroup && !this._player.hasFrame)
             this.stopScreensaver(false);
 
@@ -126,8 +138,11 @@ export class WallpaperManager {
     onSettingsChanged(key) {
         switch (key) {
         case 'video-path':
+            this._hasPlaybackError = false;
             this._lastErrorNotified = '';
+            this._pendingScreensaver = false;
             this._player.setVideoPath(this._settings.get_string('video-path'));
+            this._setupIdleWatch();
             this._syncPlayback();
             break;
         case 'mute-audio':
@@ -318,6 +333,7 @@ export class WallpaperManager {
         }
 
         // Stop screensaver if lock screen took over
+        this._pendingScreensaver = false;
         if (this._screensaverGroup)
             this.stopScreensaver(false);
 
@@ -376,7 +392,7 @@ export class WallpaperManager {
             this._idleWatchId = 0;
         }
 
-        if (!this._settings.get_boolean('enable-screensaver'))
+        if (!this._settings.get_boolean('enable-screensaver') || this._hasPlaybackError)
             return;
 
         const timeoutSec = this._settings.get_int('screensaver-timeout');
@@ -385,11 +401,11 @@ export class WallpaperManager {
 
         this._idleWatchId = this._idleMonitor.add_idle_watch(timeoutSec * 1000, () => {
             if (this._settings.get_boolean('enable-screensaver') && !Main.screenShield?.active)
-                this.startScreensaver();
+                this.startScreensaver({manual: false});
         });
     }
 
-    startScreensaver() {
+    startScreensaver({manual = false} = {}) {
         if (this._screensaverGroup)
             return;
 
@@ -400,8 +416,38 @@ export class WallpaperManager {
             Main.sessionMode.currentMode === 'unlock-dialog')
             return;
 
+        if (manual) {
+            this._hasPlaybackError = false;
+            this._lastErrorNotified = '';
+        } else if (this._hasPlaybackError) {
+            return;
+        }
+
         // Never trap the user in a black modal overlay if no video file is configured
-        if (!this._player.hasValidVideoFile())
+        if (!this._player.hasValidVideoFile()) {
+            if (manual)
+                Main.notify('Live Video Wallpaper', 'No valid video file selected.');
+            return;
+        }
+
+        // Wait for at least one decoded frame before displaying the modal overlay
+        // so codec/playback errors never flash a black screen.
+        if (!this._player.hasFrame) {
+            this._pendingScreensaver = true;
+            this._player.play();
+            return;
+        }
+
+        this._showScreensaverOverlay();
+    }
+
+    _showScreensaverOverlay() {
+        if (this._screensaverGroup)
+            return;
+
+        if (Main.layoutManager._startingUp || Main.sessionMode.isGreeter ||
+            Main.screenShield?.active || Main.screenShield?.locked ||
+            Main.sessionMode.currentMode === 'unlock-dialog')
             return;
 
         const overlay = new St.Widget({
@@ -472,6 +518,7 @@ export class WallpaperManager {
     }
 
     stopScreensaver(allowLock = false) {
+        this._pendingScreensaver = false;
         this._uninhibitIdle();
 
         if (this._screensaverArmId !== 0) {
