@@ -1,3 +1,4 @@
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 
@@ -99,18 +100,27 @@ class LiveWallpaperIndicator extends PanelMenu.Button {
 
 export default class LiveVideoWallpaperExtension extends Extension {
     enable() {
+        if (Main.sessionMode.isGreeter)
+            return;
+
+        this._isEnabled = true;
+        this._startupCompleteId = 0;
+        this._deferredInitId = 0;
+
         this._settings = this.getSettings();
 
         this._player = new VideoPlayer({
+            extensionPath: this.path,
             videoPath: this._settings.get_string('video-path'),
             muteAudio: this._settings.get_boolean('mute-audio'),
             volume: this._settings.get_double('volume'),
             fpsLimit: this._settings.get_int('fps-limit'),
             onDimensionsChanged: () => this._manager?.onVideoDimensionsChanged(),
+            onFrameStateChanged: hasFrame => this._manager?.onFrameStateChanged(hasFrame),
+            onError: message => this._manager?.onPlaybackError(message),
         });
 
         this._manager = new WallpaperManager(this._settings, this._player);
-        this._manager.init();
 
         this._settingsSignalId = this._settings.connect('changed', (_settings, key) => {
             this._manager?.onSettingsChanged(key);
@@ -123,6 +133,37 @@ export default class LiveVideoWallpaperExtension extends Extension {
         });
 
         this._updateIndicatorVisibility();
+
+        // Defer attaching background/lockscreen actors and spawning video playback
+        // until GNOME Shell finishes its login startup animation (_coverPane / uiGroup fade-in).
+        if (Main.layoutManager._startingUp) {
+            this._startupCompleteId = Main.layoutManager.connect('startup-complete', () => {
+                if (this._startupCompleteId) {
+                    Main.layoutManager.disconnect(this._startupCompleteId);
+                    this._startupCompleteId = 0;
+                }
+                this._scheduleManagerInit(150);
+            });
+        } else {
+            this._scheduleManagerInit(50);
+        }
+    }
+
+    _scheduleManagerInit(delayMs) {
+        if (!this._isEnabled || this._deferredInitId !== 0)
+            return;
+
+        this._deferredInitId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            this._deferredInitId = 0;
+            if (this._isEnabled && this._manager) {
+                try {
+                    this._manager.init();
+                } catch (e) {
+                    console.error(`[LiveVideoWallpaper] Manager init failed: ${e.message}`);
+                }
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _updateIndicatorVisibility() {
@@ -132,13 +173,25 @@ export default class LiveVideoWallpaperExtension extends Extension {
                 this._indicator.destroy();
                 this._indicator = null;
             }
-        } else if (!this._indicator) {
+        } else if (!this._indicator && this._manager) {
             this._indicator = new LiveWallpaperIndicator(this, this._settings, this._manager);
             Main.panel.addToStatusArea(this.uuid, this._indicator);
         }
     }
 
     disable() {
+        this._isEnabled = false;
+
+        if (this._startupCompleteId) {
+            Main.layoutManager.disconnect(this._startupCompleteId);
+            this._startupCompleteId = 0;
+        }
+
+        if (this._deferredInitId !== 0) {
+            GLib.source_remove(this._deferredInitId);
+            this._deferredInitId = 0;
+        }
+
         if (this._sessionModeSignalId) {
             Main.sessionMode.disconnect(this._sessionModeSignalId);
             this._sessionModeSignalId = 0;

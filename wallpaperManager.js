@@ -1,14 +1,25 @@
 import Clutter from 'gi://Clutter';
-import Cogl from 'gi://Cogl';
-import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const BLACK_COLOR = new Cogl.Color({red: 0, green: 0, blue: 0, alpha: 255});
 const SESSION_MANAGER_INHIBIT_IDLE = 8;
+
+function createLockBlurEffect() {
+    const props = {
+        name: 'live-wallpaper-blur',
+        brightness: 0.75,
+    };
+    if (GObject.Object.find_property.call(Shell.BlurEffect, 'radius'))
+        props.radius = 28;
+    else if (GObject.Object.find_property.call(Shell.BlurEffect, 'sigma'))
+        props.sigma = 28;
+    return new Shell.BlurEffect(props);
+}
 
 export class WallpaperManager {
     constructor(settings, player) {
@@ -24,8 +35,10 @@ export class WallpaperManager {
 
         this._manualPaused = false;
         this._lockRetryId = 0;
+        this._raiseIdleId = 0;
         this._idleWatchId = 0;
         this._inhibitCookie = 0;
+        this._lastErrorNotified = '';
         this._idleMonitor = global.backend.get_core_idle_monitor();
 
         this._signals = [];
@@ -85,9 +98,35 @@ export class WallpaperManager {
         this._relayoutGroup(this._screensaverGroup);
     }
 
+    onFrameStateChanged(hasFrame) {
+        if (this._desktopGroup) {
+            this._desktopGroup.visible = hasFrame && this._settings.get_boolean('enable-desktop');
+            if (this._desktopGroup.visible)
+                this._raiseDesktopGroup();
+        }
+        if (this._lockGroup)
+            this._lockGroup.visible = hasFrame && this._settings.get_boolean('enable-lockscreen');
+    }
+
+    onPlaybackError(message) {
+        if (this._screensaverGroup && !this._player.hasFrame)
+            this.stopScreensaver(false);
+
+        const isMissingPlugin = /missing a plug-in|missing decoder/i.test(message);
+        const userMessage = isMissingPlugin
+            ? 'Missing GStreamer video codec (install gstreamer1.0-libav and gstreamer1.0-plugins-bad, or use a WebM/VP8/VP9 video).'
+            : message;
+
+        if (this._lastErrorNotified !== userMessage) {
+            this._lastErrorNotified = userMessage;
+            Main.notify('Live Video Wallpaper', userMessage);
+        }
+    }
+
     onSettingsChanged(key) {
         switch (key) {
         case 'video-path':
+            this._lastErrorNotified = '';
             this._player.setVideoPath(this._settings.get_string('video-path'));
             this._syncPlayback();
             break;
@@ -121,18 +160,29 @@ export class WallpaperManager {
         }
     }
 
-    _createMonitorActors(parentGroup) {
+    _createMonitorActors(parentGroup, {blurEffect = false} = {}) {
         const monitors = Main.layoutManager.monitors;
         for (let i = 0; i < monitors.length; i++) {
             const monitor = monitors[i];
-            const container = new Clutter.Actor({
-                x: monitor.x,
-                y: monitor.y,
-                width: monitor.width,
-                height: monitor.height,
-                clip_to_allocation: true,
-                background_color: BLACK_COLOR,
-            });
+            let container;
+            if (blurEffect) {
+                container = new St.Widget({
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: monitor.height,
+                    clip_to_allocation: true,
+                });
+                container.add_effect(createLockBlurEffect());
+            } else {
+                container = new Clutter.Actor({
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: monitor.height,
+                    clip_to_allocation: true,
+                });
+            }
             container._monitorIndex = i;
 
             const videoActor = new Clutter.Actor({
@@ -198,12 +248,29 @@ export class WallpaperManager {
         this._rebuildDesktop();
         this._onScreenShieldChanged();
         if (this._screensaverGroup) {
+            this._screensaverGroup.set_size(global.stage.width, global.stage.height);
             this._screensaverGroup.destroy_all_children();
             this._createMonitorActors(this._screensaverGroup);
         }
     }
 
+    _raiseDesktopGroup() {
+        const bgGroup = Main.layoutManager._backgroundGroup;
+        if (!bgGroup || !this._desktopGroup || this._desktopGroup.get_parent() !== bgGroup)
+            return;
+        try {
+            bgGroup.set_child_above_sibling(this._desktopGroup, null);
+        } catch (_e) {
+            // Ignore if background group is mid-update
+        }
+    }
+
     _rebuildDesktop() {
+        if (this._raiseIdleId !== 0) {
+            GLib.source_remove(this._raiseIdleId);
+            this._raiseIdleId = 0;
+        }
+
         if (this._desktopGroup) {
             this._desktopGroup.destroy();
             this._desktopGroup = null;
@@ -215,12 +282,21 @@ export class WallpaperManager {
         if (!Main.layoutManager._backgroundGroup)
             return;
 
-        this._desktopGroup = new Clutter.Actor();
+        this._desktopGroup = new Clutter.Actor({
+            visible: this._player.hasFrame,
+        });
         this._desktopGroup.connect('destroy', () => {
             this._desktopGroup = null;
         });
         Main.layoutManager._backgroundGroup.add_child(this._desktopGroup);
         this._createMonitorActors(this._desktopGroup);
+
+        // Re-raise after LayoutManager finishes async background creation on monitor changes
+        this._raiseIdleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            this._raiseIdleId = 0;
+            this._raiseDesktopGroup();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _onScreenShieldChanged() {
@@ -251,7 +327,7 @@ export class WallpaperManager {
 
     _attachToUnlockDialog(attempt) {
         const dialog = Main.screenShield?._dialog;
-        if (!dialog || !dialog._backgroundGroup) {
+        if (!dialog || !dialog._backgroundGroup || dialog._backgroundGroup.get_parent() !== dialog) {
             if (attempt < 15) {
                 this._lockRetryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
                     this._lockRetryId = 0;
@@ -267,24 +343,24 @@ export class WallpaperManager {
             this._lockGroup = null;
         }
 
-        const lockGroup = new Clutter.Actor();
+        const lockGroup = new Clutter.Actor({
+            visible: this._player.hasFrame,
+        });
         lockGroup.connect('destroy', () => {
             if (this._lockGroup === lockGroup)
                 this._lockGroup = null;
         });
 
-        if (this._settings.get_boolean('lockscreen-blur')) {
-            const blur = new Shell.BlurEffect({
-                name: 'live-wallpaper-blur',
-                radius: 28,
-                brightness: 0.75,
+        try {
+            this._lockGroup = lockGroup;
+            dialog.insert_child_above(lockGroup, dialog._backgroundGroup);
+            this._createMonitorActors(lockGroup, {
+                blurEffect: this._settings.get_boolean('lockscreen-blur'),
             });
-            lockGroup.add_effect(blur);
+        } catch (e) {
+            console.warn(`[LiveVideoWallpaper] Failed to attach lock screen wallpaper: ${e.message}`);
+            lockGroup.destroy();
         }
-
-        this._lockGroup = lockGroup;
-        dialog.insert_child_above(lockGroup, dialog._backgroundGroup);
-        this._createMonitorActors(lockGroup);
     }
 
     _clearLockRetry() {
@@ -317,7 +393,15 @@ export class WallpaperManager {
         if (this._screensaverGroup)
             return;
 
-        if (Main.screenShield?.active)
+        if (Main.layoutManager._startingUp || Main.sessionMode.isGreeter)
+            return;
+
+        if (Main.screenShield?.active || Main.screenShield?.locked ||
+            Main.sessionMode.currentMode === 'unlock-dialog')
+            return;
+
+        // Never trap the user in a black modal overlay if no video file is configured
+        if (!this._player.hasValidVideoFile())
             return;
 
         const overlay = new St.Widget({
@@ -327,6 +411,7 @@ export class WallpaperManager {
             y: 0,
             width: global.stage.width,
             height: global.stage.height,
+            style: 'background-color: #000000;',
         });
 
         this._screensaverGroup = overlay;
@@ -347,6 +432,11 @@ export class WallpaperManager {
             return Clutter.EVENT_STOP;
         });
 
+        overlay.connect('touch-event', () => {
+            this.stopScreensaver(true);
+            return Clutter.EVENT_STOP;
+        });
+
         overlay.connect('motion-event', () => {
             if (this._screensaverArmed)
                 this.stopScreensaver(true);
@@ -360,6 +450,12 @@ export class WallpaperManager {
             this._screensaverGrab = Main.pushModal(overlay);
         } catch (e) {
             console.warn(`[LiveVideoWallpaper] pushModal failed for screensaver: ${e.message}`);
+            this._screensaverGrab = null;
+        }
+
+        if (!this._screensaverGrab) {
+            this.stopScreensaver(false);
+            return;
         }
 
         overlay.grab_key_focus();
@@ -385,7 +481,11 @@ export class WallpaperManager {
         this._screensaverArmed = false;
 
         if (this._screensaverGrab) {
-            Main.popModal(this._screensaverGrab);
+            try {
+                Main.popModal(this._screensaverGrab);
+            } catch (e) {
+                console.warn(`[LiveVideoWallpaper] popModal warning: ${e.message}`);
+            }
             this._screensaverGrab = null;
         }
 
@@ -510,6 +610,11 @@ export class WallpaperManager {
 
     destroy() {
         this._clearLockRetry();
+
+        if (this._raiseIdleId !== 0) {
+            GLib.source_remove(this._raiseIdleId);
+            this._raiseIdleId = 0;
+        }
 
         if (this._idleWatchId !== 0) {
             this._idleMonitor.remove_watch(this._idleWatchId);

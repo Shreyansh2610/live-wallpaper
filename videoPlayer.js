@@ -1,46 +1,61 @@
+import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import Gst from 'gi://Gst';
-import GstApp from 'gi://GstApp';
 import St from 'gi://St';
 
-let gstInitialized = false;
+const FRAME_MAGIC = 0x4C565746; // 'LVWF'
+const ERROR_MAGIC = 0x4C565745; // 'LVWE'
+const MAX_FRAME_BYTES = 64 * 1024 * 1024; // 64 MiB safety cap
 
-function ensureGstInitialized() {
-    if (!gstInitialized) {
-        Gst.init(null);
-        gstInitialized = true;
+function getCoglContext() {
+    try {
+        const backend = global.stage?.context?.get_backend?.() ?? Clutter.get_default_backend?.();
+        return backend?.get_cogl_context?.() ?? null;
+    } catch (_e) {
+        return null;
     }
 }
 
 /**
- * Shared GStreamer playbin + AppSink video decoder that renders frames
- * into a single St.ImageContent usable by multiple Clutter.Actors.
+ * Out-of-process GStreamer video decoder controller that receives decoded RGBA
+ * frames over a pipe from videoWorker.js and uploads them to St.ImageContent.
+ * Keeping GStreamer out of the GNOME Shell compositor process prevents
+ * plugin/codec/audio/EGL deadlocks from freezing the desktop on login.
  */
 export class VideoPlayer {
-    constructor({videoPath, muteAudio = true, volume = 0.0, fpsLimit = 30, onDimensionsChanged = null}) {
-        ensureGstInitialized();
-
+    constructor({
+        extensionPath,
+        videoPath,
+        muteAudio = true,
+        volume = 0.0,
+        fpsLimit = 30,
+        onDimensionsChanged = null,
+        onFrameStateChanged = null,
+        onError = null,
+    }) {
+        this._workerPath = GLib.build_filenamev([extensionPath, 'videoWorker.js']);
         this._videoPath = videoPath;
         this._muteAudio = muteAudio;
         this._volume = volume;
-        this._fpsLimit = fpsLimit;
+        this._fpsLimit = Math.max(10, Math.min(60, fpsLimit));
         this._onDimensionsChanged = onDimensionsChanged;
+        this._onFrameStateChanged = onFrameStateChanged;
+        this._onError = onError;
 
-        this._coglContext = global.stage.context.get_backend().get_cogl_context();
+        this._coglContext = getCoglContext();
         this._content = St.ImageContent.new_with_preferred_size(1920, 1080);
 
         this._videoWidth = 0;
         this._videoHeight = 0;
-        this._pipeline = null;
-        this._appsink = null;
-        this._bus = null;
-        this._tickId = 0;
+        this._hasFrame = false;
         this._isPlaying = false;
         this._isDestroyed = false;
 
-        this._buildPipeline();
+        this._proc = null;
+        this._stdin = null;
+        this._stdout = null;
+        this._cancellable = null;
     }
 
     get content() {
@@ -59,42 +74,240 @@ export class VideoPlayer {
         return this._isPlaying;
     }
 
-    _buildPipeline() {
-        if (this._pipeline) {
-            this._pipeline.set_state(Gst.State.NULL);
-            this._pipeline = null;
-            this._appsink = null;
-            this._bus = null;
+    get hasFrame() {
+        return this._hasFrame;
+    }
+
+    hasValidVideoFile() {
+        if (!this._videoPath)
+            return false;
+        try {
+            return Gio.File.new_for_path(this._videoPath).query_exists(null);
+        } catch (_e) {
+            return false;
+        }
+    }
+
+    _ensureWorker() {
+        if (this._isDestroyed || this._proc)
+            return Boolean(this._proc);
+
+        if (!this._coglContext) {
+            console.error('[LiveVideoWallpaper] Failed to acquire CoglContext');
+            return false;
         }
 
-        const pipeline = Gst.ElementFactory.make('playbin', 'live-wallpaper-playbin');
-        if (!pipeline) {
-            console.error('[LiveVideoWallpaper] Failed to create GStreamer playbin element');
+        try {
+            const cancellable = new Gio.Cancellable();
+            const proc = Gio.Subprocess.new(
+                ['gjs', '-m', this._workerPath],
+                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
+            );
+            this._proc = proc;
+            this._stdin = proc.get_stdin_pipe();
+            this._stdout = proc.get_stdout_pipe();
+            this._cancellable = cancellable;
+
+            proc.wait_check_async(cancellable, (_p, res) => {
+                try {
+                    _p.wait_check_finish(res);
+                } catch (e) {
+                    if (!this._isDestroyed && !e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        console.warn(`[LiveVideoWallpaper] Video worker exited unexpectedly: ${e.message}`);
+                }
+                if (this._proc === proc)
+                    this._cleanupWorker(false);
+            });
+
+            this._readNextFrame(proc, this._stdout, cancellable);
+            return true;
+        } catch (e) {
+            console.error(`[LiveVideoWallpaper] Failed to spawn video worker: ${e.message}`);
+            this._cleanupWorker(false);
+            return false;
+        }
+    }
+
+    _cleanupWorker(terminateProcess) {
+        const proc = this._proc;
+        const stdin = this._stdin;
+        const stdout = this._stdout;
+        const cancellable = this._cancellable;
+
+        this._proc = null;
+        this._stdin = null;
+        this._stdout = null;
+        this._cancellable = null;
+
+        if (cancellable)
+            cancellable.cancel();
+
+        if (terminateProcess && proc) {
+            try {
+                if (stdin)
+                    stdin.write_all(new TextEncoder().encode('{"cmd":"quit"}\n'), null);
+            } catch (_e) {
+                // Ignore broken pipe
+            }
+            try {
+                proc.force_exit();
+            } catch (_e) {
+                // Ignore if already exited
+            }
+        }
+
+        try {
+            stdin?.close(null);
+        } catch (_e) { /* ignore */ }
+        try {
+            stdout?.close(null);
+        } catch (_e) { /* ignore */ }
+
+        if (!terminateProcess) {
+            this._isPlaying = false;
+            if (this._hasFrame) {
+                this._hasFrame = false;
+                this._onFrameStateChanged?.(false);
+            }
+        }
+    }
+
+    _sendCommand(obj) {
+        if (this._isDestroyed || !this._stdin)
+            return false;
+
+        try {
+            const payload = new TextEncoder().encode(`${JSON.stringify(obj)}\n`);
+            this._stdin.write_all(payload, null);
+            return true;
+        } catch (e) {
+            console.warn(`[LiveVideoWallpaper] Failed to write command to worker: ${e.message}`);
+            this._cleanupWorker(true);
+            return false;
+        }
+    }
+
+    _readExactAsync(stream, length, cancellable, callback) {
+        const chunks = [];
+        let remaining = length;
+
+        const step = () => {
+            stream.read_bytes_async(remaining, GLib.PRIORITY_DEFAULT, cancellable, (s, res) => {
+                let chunk;
+                try {
+                    chunk = s.read_bytes_finish(res);
+                } catch (e) {
+                    callback(e, null);
+                    return;
+                }
+
+                if (!chunk || chunk.get_size() === 0) {
+                    callback(new Error('EOF'), null);
+                    return;
+                }
+
+                chunks.push(chunk);
+                remaining -= chunk.get_size();
+                if (remaining > 0) {
+                    step();
+                    return;
+                }
+
+                if (chunks.length === 1) {
+                    callback(null, chunks[0]);
+                } else {
+                    const combined = new Uint8Array(length);
+                    let offset = 0;
+                    for (const c of chunks) {
+                        const arr = c.toArray();
+                        combined.set(arr, offset);
+                        offset += arr.length;
+                    }
+                    callback(null, GLib.Bytes.new(combined));
+                }
+            });
+        };
+
+        step();
+    }
+
+    _readNextFrame(proc, stdout, cancellable) {
+        if (this._isDestroyed || this._proc !== proc)
             return;
-        }
 
-        const videoBin = Gst.parse_bin_from_description(
-            'videoconvert ! video/x-raw,format=RGBA ! appsink name=appsink max-buffers=1 drop=true sync=true emit-signals=false',
-            true
-        );
-        const appsink = videoBin.get_by_name('appsink');
-        if (!appsink) {
-            console.error('[LiveVideoWallpaper] Failed to create appsink');
+        this._readExactAsync(stdout, 16, cancellable, (err, headerBytes) => {
+            if (err || this._isDestroyed || this._proc !== proc)
+                return;
+
+            const hArr = headerBytes.toArray();
+            const dv = new DataView(hArr.buffer, hArr.byteOffset, 16);
+            const magic = dv.getUint32(0, true);
+            const width = dv.getUint32(4, true);
+            const height = dv.getUint32(8, true);
+            const byteLen = dv.getUint32(12, true);
+
+            if (magic === ERROR_MAGIC && byteLen > 0 && byteLen <= 65536) {
+                this._readExactAsync(stdout, byteLen, cancellable, (errPayloadErr, errBytes) => {
+                    if (errPayloadErr || this._isDestroyed || this._proc !== proc)
+                        return;
+                    const errMsg = new TextDecoder().decode(errBytes.toArray());
+                    this._isPlaying = false;
+                    if (this._hasFrame) {
+                        this._hasFrame = false;
+                        this._onFrameStateChanged?.(false);
+                    }
+                    this._onError?.(errMsg);
+                    this._readNextFrame(proc, stdout, cancellable);
+                });
+                return;
+            }
+
+            if (magic !== FRAME_MAGIC || width <= 0 || height <= 0 ||
+                byteLen !== width * height * 4 || byteLen > MAX_FRAME_BYTES) {
+                console.error(`[LiveVideoWallpaper] Invalid frame header from worker (${width}x${height}, ${byteLen} bytes)`);
+                this._cleanupWorker(true);
+                return;
+            }
+
+            this._readExactAsync(stdout, byteLen, cancellable, (payloadErr, frameBytes) => {
+                if (payloadErr || this._isDestroyed || this._proc !== proc)
+                    return;
+
+                this._handleFrame(width, height, frameBytes);
+                this._sendCommand({cmd: 'ack'});
+                this._readNextFrame(proc, stdout, cancellable);
+            });
+        });
+    }
+
+    _handleFrame(width, height, frameBytes) {
+        if (this._isDestroyed || !this._content || !this._coglContext)
             return;
+
+        if (width !== this._videoWidth || height !== this._videoHeight) {
+            this._videoWidth = width;
+            this._videoHeight = height;
+            this._content.set_preferred_width(width);
+            this._content.set_preferred_height(height);
+            this._onDimensionsChanged?.(width, height);
         }
 
-        pipeline.set_property('video-sink', videoBin);
-        pipeline.set_property('mute', this._muteAudio);
-        pipeline.set_property('volume', this._volume);
-
-        if (this._videoPath) {
-            const file = Gio.File.new_for_path(this._videoPath);
-            pipeline.set_property('uri', file.get_uri());
+        try {
+            this._content.set_bytes(
+                this._coglContext,
+                frameBytes,
+                Cogl.PixelFormat.RGBA_8888,
+                width,
+                height,
+                width * 4
+            );
+            if (!this._hasFrame) {
+                this._hasFrame = true;
+                this._onFrameStateChanged?.(true);
+            }
+        } catch (e) {
+            console.error(`[LiveVideoWallpaper] Failed to upload frame bytes: ${e.message}`);
         }
-
-        this._pipeline = pipeline;
-        this._appsink = appsink;
-        this._bus = pipeline.get_bus();
     }
 
     setVideoPath(videoPath) {
@@ -106,21 +319,24 @@ export class VideoPlayer {
         this.stop();
         this._videoWidth = 0;
         this._videoHeight = 0;
-        this._buildPipeline();
+        if (this._hasFrame) {
+            this._hasFrame = false;
+            this._onFrameStateChanged?.(false);
+        }
         if (wasPlaying)
             this.play();
     }
 
     setMute(mute) {
         this._muteAudio = mute;
-        if (this._pipeline)
-            this._pipeline.set_property('mute', mute);
+        if (this._proc)
+            this._sendCommand({cmd: 'config', mute});
     }
 
     setVolume(volume) {
         this._volume = volume;
-        if (this._pipeline)
-            this._pipeline.set_property('volume', volume);
+        if (this._proc)
+            this._sendCommand({cmd: 'config', volume});
     }
 
     setFpsLimit(fpsLimit) {
@@ -129,147 +345,56 @@ export class VideoPlayer {
             return;
 
         this._fpsLimit = clamped;
-        if (this._isPlaying) {
-            this._stopTick();
-            this._startTick();
-        }
+        if (this._proc)
+            this._sendCommand({cmd: 'config', fps: clamped});
     }
 
     play() {
-        if (this._isDestroyed || !this._pipeline || !this._videoPath)
+        if (this._isDestroyed || !this.hasValidVideoFile())
             return;
 
-        const file = Gio.File.new_for_path(this._videoPath);
-        if (!file.query_exists(null)) {
-            console.warn(`[LiveVideoWallpaper] Video file not found: ${this._videoPath}`);
+        if (this._isPlaying && this._proc)
             return;
-        }
+
+        if (!this._ensureWorker())
+            return;
 
         this._isPlaying = true;
-        this._pipeline.set_state(Gst.State.PLAYING);
-        this._startTick();
-    }
-
-    pause() {
-        if (this._isDestroyed || !this._pipeline)
-            return;
-
-        this._isPlaying = false;
-        this._stopTick();
-        this._pipeline.set_state(Gst.State.PAUSED);
-    }
-
-    stop() {
-        if (this._isDestroyed || !this._pipeline)
-            return;
-
-        this._isPlaying = false;
-        this._stopTick();
-        this._pipeline.set_state(Gst.State.NULL);
-    }
-
-    _startTick() {
-        if (this._tickId !== 0)
-            return;
-
-        const intervalMs = Math.max(16, Math.round(1000 / this._fpsLimit));
-        this._tickId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, intervalMs, () => {
-            if (this._isDestroyed || !this._isPlaying) {
-                this._tickId = 0;
-                return GLib.SOURCE_REMOVE;
-            }
-            this._pollFrame();
-            return GLib.SOURCE_CONTINUE;
+        this._sendCommand({
+            cmd: 'play',
+            path: this._videoPath,
+            mute: this._muteAudio,
+            volume: this._volume,
+            fps: this._fpsLimit,
         });
     }
 
-    _stopTick() {
-        if (this._tickId !== 0) {
-            GLib.source_remove(this._tickId);
-            this._tickId = 0;
-        }
+    pause() {
+        if (this._isDestroyed)
+            return;
+
+        this._isPlaying = false;
+        if (this._proc)
+            this._sendCommand({cmd: 'pause'});
     }
 
-    _pollFrame() {
-        if (!this._pipeline || !this._appsink || !this._bus)
+    stop() {
+        if (this._isDestroyed)
             return;
 
-        // Handle EOS (seamless loop) and errors on the main thread
-        let msg = this._bus.pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR);
-        while (msg !== null) {
-            if (msg.type === Gst.MessageType.EOS) {
-                this._pipeline.seek_simple(
-                    Gst.Format.TIME,
-                    Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                    0
-                );
-            } else if (msg.type === Gst.MessageType.ERROR) {
-                const [err, debug] = msg.parse_error();
-                console.error(`[LiveVideoWallpaper] GStreamer error: ${err?.message} (${debug})`);
-            }
-            msg = this._bus.pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR);
-        }
-
-        // Pull latest decoded RGBA frame without blocking
-        const sample = this._appsink.try_pull_sample(0);
-        if (!sample)
-            return;
-
-        const caps = sample.get_caps();
-        if (!caps)
-            return;
-
-        const structure = caps.get_structure(0);
-        if (!structure)
-            return;
-
-        const [okW, width] = structure.get_int('width');
-        const [okH, height] = structure.get_int('height');
-        if (!okW || !okH || width <= 0 || height <= 0)
-            return;
-
-        if (width !== this._videoWidth || height !== this._videoHeight) {
-            this._videoWidth = width;
-            this._videoHeight = height;
-            this._content.set_preferred_width(width);
-            this._content.set_preferred_height(height);
-            this._onDimensionsChanged?.(width, height);
-        }
-
-        const buffer = sample.get_buffer();
-        if (!buffer)
-            return;
-
-        const [okMap, mapInfo] = buffer.map(Gst.MapFlags.READ);
-        if (!okMap)
-            return;
-
-        try {
-            const rowStride = Math.floor(mapInfo.size / height);
-            const bytes = GLib.Bytes.new(mapInfo.data);
-            this._content.set_bytes(
-                this._coglContext,
-                bytes,
-                Cogl.PixelFormat.RGBA_8888,
-                width,
-                height,
-                rowStride
-            );
-        } finally {
-            buffer.unmap(mapInfo);
-        }
+        this._isPlaying = false;
+        if (this._proc)
+            this._sendCommand({cmd: 'stop'});
     }
 
     destroy() {
         this._isDestroyed = true;
         this._isPlaying = false;
-        this._stopTick();
-        if (this._pipeline) {
-            this._pipeline.set_state(Gst.State.NULL);
-            this._pipeline = null;
-        }
-        this._appsink = null;
-        this._bus = null;
+        this._hasFrame = false;
+        this._cleanupWorker(true);
         this._content = null;
+        this._onDimensionsChanged = null;
+        this._onFrameStateChanged = null;
+        this._onError = null;
     }
 }

@@ -2,7 +2,7 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.live-video-wallpaper" path="/org/gnome/shell/extensions/live-video-wallpaper/">
     <key name="video-path" type="s">
-      <default>'/home/shreyansh.b/Videos/clean_by_devriq_tools_gta5.mp4'</default>
+      <default>''</default>
       <summary>Video file path</summary>
       <description>Absolute path to the video file used for live wallpaper, lock screen, and screensaver.</description>
     </key>
