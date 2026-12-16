@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -7,6 +8,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const BLACK_COLOR = new Cogl.Color({red: 0, green: 0, blue: 0, alpha: 255});
+const SESSION_MANAGER_INHIBIT_IDLE = 8;
 
 export class WallpaperManager {
     constructor(settings, player) {
@@ -23,6 +25,7 @@ export class WallpaperManager {
         this._manualPaused = false;
         this._lockRetryId = 0;
         this._idleWatchId = 0;
+        this._inhibitCookie = 0;
         this._idleMonitor = global.backend.get_core_idle_monitor();
 
         this._signals = [];
@@ -43,6 +46,10 @@ export class WallpaperManager {
             this._signals.push([
                 Main.screenShield,
                 Main.screenShield.connect('locked-changed', () => this._onScreenShieldChanged()),
+            ]);
+            this._signals.push([
+                Main.screenShield,
+                Main.screenShield.connect('wake-up-screen', () => this._onScreenShieldChanged()),
             ]);
         }
 
@@ -364,10 +371,13 @@ export class WallpaperManager {
             return GLib.SOURCE_REMOVE;
         });
 
+        this._inhibitIdle();
         this._syncPlayback();
     }
 
     stopScreensaver(allowLock = false) {
+        this._uninhibitIdle();
+
         if (this._screensaverArmId !== 0) {
             GLib.source_remove(this._screensaverArmId);
             this._screensaverArmId = 0;
@@ -391,6 +401,73 @@ export class WallpaperManager {
             Main.screenShield?.lock(true);
 
         this._syncPlayback();
+    }
+
+    _inhibitIdle() {
+        if (this._inhibitCookie !== 0)
+            return;
+
+        Gio.DBus.session.call(
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            'Inhibit',
+            new GLib.Variant('(susu)', [
+                'Live Video Wallpaper',
+                0,
+                'Screensaver video is playing',
+                SESSION_MANAGER_INHIBIT_IDLE,
+            ]),
+            new GLib.VariantType('(u)'),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    const reply = conn.call_finish(res);
+                    const [cookie] = reply.deep_unpack();
+                    if (this._screensaverGroup) {
+                        this._inhibitCookie = cookie;
+                    } else {
+                        // Screensaver was already stopped before DBus reply arrived
+                        conn.call(
+                            'org.gnome.SessionManager',
+                            '/org/gnome/SessionManager',
+                            'org.gnome.SessionManager',
+                            'Uninhibit',
+                            new GLib.Variant('(u)', [cookie]),
+                            null,
+                            Gio.DBusCallFlags.NONE,
+                            -1,
+                            null,
+                            null
+                        );
+                    }
+                } catch (e) {
+                    console.warn(`[LiveVideoWallpaper] Idle inhibit failed: ${e.message}`);
+                }
+            }
+        );
+    }
+
+    _uninhibitIdle() {
+        if (this._inhibitCookie === 0)
+            return;
+
+        const cookie = this._inhibitCookie;
+        this._inhibitCookie = 0;
+        Gio.DBus.session.call(
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            'Uninhibit',
+            new GLib.Variant('(u)', [cookie]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            null
+        );
     }
 
     _isAnyMonitorFullscreen() {

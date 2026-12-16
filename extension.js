@@ -79,7 +79,13 @@ class LiveWallpaperIndicator extends PanelMenu.Button {
         const prefsItem = new PopupMenu.PopupMenuItem('Settings…');
         prefsItem.connect('activate', () => {
             this.menu.close();
-            this._extension.openPreferences();
+            try {
+                const res = this._extension.openPreferences();
+                if (res && typeof res.catch === 'function')
+                    res.catch(e => console.error(`[LiveVideoWallpaper] openPreferences failed: ${e.message}`));
+            } catch (e) {
+                console.error(`[LiveVideoWallpaper] openPreferences error: ${e.message}`);
+            }
         });
         this.menu.addMenuItem(prefsItem);
     }
