@@ -1,0 +1,19 @@
+{
+  "uuid": "live-video-wallpaper@shreyansh.local",
+  "name": "Live Video Wallpaper & Screensaver",
+  "description": "Plays a looping video as live wallpaper on the desktop, lock screen, and screensaver mode.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.live-video-wallpaper",
+  "version": 1
+}

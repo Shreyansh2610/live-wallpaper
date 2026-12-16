@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.live-video-wallpaper" path="/org/gnome/shell/extensions/live-video-wallpaper/">
+    <key name="video-path" type="s">
+      <default>'/home/shreyansh.b/Videos/clean_by_devriq_tools_gta5.mp4'</default>
+      <summary>Video file path</summary>
+      <description>Absolute path to the video file used for live wallpaper, lock screen, and screensaver.</description>
+    </key>
+    <key name="enable-desktop" type="b">
+      <default>true</default>
+      <summary>Enable on Desktop</summary>
+      <description>Play the video as the desktop live wallpaper.</description>
+    </key>
+    <key name="enable-lockscreen" type="b">
+      <default>true</default>
+      <summary>Enable on Lock Screen</summary>
+      <description>Play the video on the GNOME lock screen.</description>
+    </key>
+    <key name="lockscreen-blur" type="b">
+      <default>false</default>
+      <summary>Blur Lock Screen Video</summary>
+      <description>Apply a blur effect to the video on the lock screen.</description>
+    </key>
+    <key name="enable-screensaver" type="b">
+      <default>true</default>
+      <summary>Enable Screensaver Mode</summary>
+      <description>Show fullscreen video screensaver after idle timeout or when triggered manually.</description>
+    </key>
+    <key name="screensaver-timeout" type="i">
+      <default>120</default>
+      <range min="0" max="3600"/>
+      <summary>Screensaver Idle Timeout (seconds)</summary>
+      <description>Seconds of inactivity before launching screensaver mode. Set to 0 for manual trigger only.</description>
+    </key>
+    <key name="screensaver-lock-on-exit" type="b">
+      <default>false</default>
+      <summary>Lock Screen After Screensaver</summary>
+      <description>Require unlock when dismissing the screensaver.</description>
+    </key>
+    <key name="mute-audio" type="b">
+      <default>true</default>
+      <summary>Mute Audio</summary>
+      <description>Mute video audio playback.</description>
+    </key>
+    <key name="volume" type="d">
+      <default>0.0</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Audio Volume</summary>
+      <description>Volume level when audio is unmuted (0.0 to 1.0).</description>
+    </key>
+    <key name="scaling-mode" type="s">
+      <default>'cover'</default>
+      <summary>Video Scaling Mode</summary>
+      <description>How the video fits the screen: cover, contain, or stretch.</description>
+    </key>
+    <key name="pause-on-fullscreen" type="b">
+      <default>true</default>
+      <summary>Pause on Fullscreen</summary>
+      <description>Pause desktop video playback when a window is fullscreen.</description>
+    </key>
+    <key name="fps-limit" type="i">
+      <default>30</default>
+      <range min="10" max="60"/>
+      <summary>Target Frame Rate</summary>
+      <description>Maximum frame polling rate in frames per second.</description>
+    </key>
+  </schema>
+</schemalist>
