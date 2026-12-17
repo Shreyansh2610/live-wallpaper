@@ -12,7 +12,7 @@ echo "Installing extension to ${DEST_DIR}..."
 rm -rf "${DEST_DIR}"
 mkdir -p "${DEST_DIR}"
 cp -r "${SRC_DIR}/metadata.json" "${SRC_DIR}/extension.js" "${SRC_DIR}/prefs.js" \
-      "${SRC_DIR}/videoPlayer.js" "${SRC_DIR}/videoWorker.js" "${SRC_DIR}/wallpaperManager.js" \
+      "${SRC_DIR}/videoPlayer.js" "${SRC_DIR}/videoWorker.py" "${SRC_DIR}/wallpaperManager.js" \
       "${SRC_DIR}/schemas" "${DEST_DIR}/"
 
 echo "Enabling extension ${UUID}..."

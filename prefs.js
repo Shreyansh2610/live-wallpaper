@@ -17,13 +17,13 @@ export default class LiveVideoWallpaperPreferences extends ExtensionPreferences 
         // Video Source Group
         const sourceGroup = new Adw.PreferencesGroup({
             title: 'Video Source',
-            description: 'Select the video file to play on your desktop, lock screen, and screensaver.',
+            description: 'Select the video or animated GIF file to play on your desktop, lock screen, and screensaver.',
         });
         page.add(sourceGroup);
 
         const videoRow = new Adw.ActionRow({
-            title: 'Video File',
-            subtitle: settings.get_string('video-path') || 'No video selected',
+            title: 'Video / GIF File',
+            subtitle: settings.get_string('video-path') || 'No file selected',
         });
         const chooseBtn = new Gtk.Button({
             label: 'Choose…',
@@ -31,12 +31,13 @@ export default class LiveVideoWallpaperPreferences extends ExtensionPreferences 
         });
         chooseBtn.connect('clicked', () => {
             const dialog = new Gtk.FileDialog({
-                title: 'Select Wallpaper Video',
+                title: 'Select Wallpaper Video or GIF',
                 modal: true,
             });
             const filter = new Gtk.FileFilter();
-            filter.set_name('Video Files');
+            filter.set_name('Video & GIF Files');
             filter.add_mime_type('video/*');
+            filter.add_mime_type('image/gif');
             const filters = new Gio.ListStore({item_type: Gtk.FileFilter});
             filters.append(filter);
             dialog.set_filters(filters);

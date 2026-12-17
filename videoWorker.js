@@ -22,7 +22,13 @@ try {
 Gst.init(null);
 
 class VideoWorker {
-    constructor() {
+    constructor(shmPath) {
+        this._shmPath = shmPath;
+        this._shmIo = null;
+        this._shmOut = null;
+        this._lastShmSize = 0;
+        this._packedBuffer = null;
+
         this._loop = GLib.MainLoop.new(null, false);
         this._cancellable = new Gio.Cancellable();
 
@@ -142,7 +148,7 @@ class VideoWorker {
         }
 
         const videoBin = Gst.parse_bin_from_description(
-            'videoconvert ! video/x-raw,format=RGBA ! appsink name=appsink max-buffers=1 drop=true sync=true emit-signals=false',
+            'videoconvert ! videoscale ! video/x-raw,format=RGBA,width=[1,1920],height=[1,1080] ! appsink name=appsink max-buffers=1 drop=true sync=true emit-signals=false',
             true
         );
         const appsink = videoBin?.get_by_name('appsink');
@@ -152,6 +158,7 @@ class VideoWorker {
         }
 
         pipeline.set_property('video-sink', videoBin);
+        pipeline.set_property('buffer-size', 2 * 1024 * 1024);
         this._applyAudioConfig(pipeline);
 
         if (this._videoPath) {
@@ -338,20 +345,37 @@ class VideoWorker {
             if (mapInfo.size < expectedSize)
                 return;
 
-            let payloadBytes;
+            if (!this._shmIo) {
+                const shmFile = Gio.File.new_for_path(this._shmPath);
+                this._shmIo = shmFile.replace_readwrite(
+                    null,
+                    false,
+                    Gio.FileCreateFlags.PRIVATE,
+                    this._cancellable
+                );
+                this._shmOut = this._shmIo.get_output_stream();
+            }
+
+            this._shmIo.seek(0, GLib.SeekType.SET, this._cancellable);
+
             if (mapInfo.size === expectedSize) {
-                payloadBytes = GLib.Bytes.new(mapInfo.data);
+                this._shmOut.write_all(mapInfo.data, this._cancellable);
             } else {
-                // Strip any row stride padding so parent receives tightly packed RGBA
+                // Strip any row stride padding, reusing a single buffer
+                if (!this._packedBuffer || this._packedBuffer.length !== expectedSize)
+                    this._packedBuffer = new Uint8Array(expectedSize);
                 const srcStride = Math.floor(mapInfo.size / height);
-                const packed = new Uint8Array(expectedSize);
                 const src = mapInfo.data;
                 for (let row = 0; row < height; row++) {
                     const srcOff = row * srcStride;
-                    packed.set(src.subarray(srcOff, srcOff + expectedRowBytes), row * expectedRowBytes);
+                    this._packedBuffer.set(src.subarray(srcOff, srcOff + expectedRowBytes), row * expectedRowBytes);
                 }
-                payloadBytes = GLib.Bytes.new(packed);
+                this._shmOut.write_all(this._packedBuffer, this._cancellable);
             }
+
+            if (expectedSize < this._lastShmSize)
+                this._shmIo.truncate(expectedSize, this._cancellable);
+            this._lastShmSize = expectedSize;
 
             const header = new Uint8Array(16);
             const dv = new DataView(header.buffer);
@@ -361,7 +385,6 @@ class VideoWorker {
             dv.setUint32(12, expectedSize, true);
 
             this._stdout.write_bytes(GLib.Bytes.new(header), this._cancellable);
-            this._stdout.write_bytes(payloadBytes, this._cancellable);
             this._awaitingAck = true;
         } catch (e) {
             if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
@@ -396,9 +419,20 @@ class VideoWorker {
         this._isQuitting = true;
         this._cancellable.cancel();
         this._destroyPipeline();
+        this._packedBuffer = null;
+        try {
+            this._shmIo?.close(null);
+        } catch (_e) { /* ignore */ }
+        this._shmIo = null;
+        this._shmOut = null;
         this._loop.quit();
     }
 }
 
-const worker = new VideoWorker();
-worker.run();
+const shmPath = ARGV[0];
+if (!shmPath) {
+    console.error('[LiveVideoWallpaper Worker] Missing shared memory path argument');
+} else {
+    const worker = new VideoWorker(shmPath);
+    worker.run();
+}

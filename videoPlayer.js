@@ -3,10 +3,12 @@ import Cogl from 'gi://Cogl';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
+import System from 'system';
 
 const FRAME_MAGIC = 0x4C565746; // 'LVWF'
 const ERROR_MAGIC = 0x4C565745; // 'LVWE'
 const MAX_FRAME_BYTES = 64 * 1024 * 1024; // 64 MiB safety cap
+const GC_INTERVAL_FRAMES = 30;
 
 function getCoglContext() {
     try {
@@ -34,7 +36,7 @@ export class VideoPlayer {
         onFrameStateChanged = null,
         onError = null,
     }) {
-        this._workerPath = GLib.build_filenamev([extensionPath, 'videoWorker.js']);
+        this._workerPath = GLib.build_filenamev([extensionPath, 'videoWorker.py']);
         this._videoPath = videoPath;
         this._muteAudio = muteAudio;
         this._volume = volume;
@@ -44,10 +46,11 @@ export class VideoPlayer {
         this._onError = onError;
 
         this._coglContext = getCoglContext();
-        this._content = St.ImageContent.new_with_preferred_size(1920, 1080);
+        this._content = St.ImageContent.new_with_preferred_size(1280, 720);
 
         this._videoWidth = 0;
         this._videoHeight = 0;
+        this._frameCount = 0;
         this._hasFrame = false;
         this._isPlaying = false;
         this._isDestroyed = false;
@@ -56,6 +59,7 @@ export class VideoPlayer {
         this._stdin = null;
         this._stdout = null;
         this._cancellable = null;
+        this._shmPath = null;
     }
 
     get content() {
@@ -99,14 +103,19 @@ export class VideoPlayer {
 
         try {
             const cancellable = new Gio.Cancellable();
+            const shmPath = GLib.build_filenamev([
+                GLib.get_user_runtime_dir(),
+                `live-video-wallpaper-${Date.now()}-${Math.floor(Math.random() * 1e6)}.raw`,
+            ]);
             const proc = Gio.Subprocess.new(
-                ['gjs', '-m', this._workerPath],
+                ['python3', this._workerPath, shmPath],
                 Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
             );
             this._proc = proc;
             this._stdin = proc.get_stdin_pipe();
             this._stdout = proc.get_stdout_pipe();
             this._cancellable = cancellable;
+            this._shmPath = shmPath;
 
             proc.wait_check_async(cancellable, (_p, res) => {
                 try {
@@ -133,11 +142,13 @@ export class VideoPlayer {
         const stdin = this._stdin;
         const stdout = this._stdout;
         const cancellable = this._cancellable;
+        const shmPath = this._shmPath;
 
         this._proc = null;
         this._stdin = null;
         this._stdout = null;
         this._cancellable = null;
+        this._shmPath = null;
 
         if (cancellable)
             cancellable.cancel();
@@ -162,6 +173,12 @@ export class VideoPlayer {
         try {
             stdout?.close(null);
         } catch (_e) { /* ignore */ }
+
+        if (shmPath) {
+            try {
+                Gio.File.new_for_path(shmPath).delete(null);
+            } catch (_e) { /* ignore */ }
+        }
 
         if (!terminateProcess) {
             this._isPlaying = false;
@@ -269,14 +286,23 @@ export class VideoPlayer {
                 return;
             }
 
-            this._readExactAsync(stdout, byteLen, cancellable, (payloadErr, frameBytes) => {
-                if (payloadErr || this._isDestroyed || this._proc !== proc)
-                    return;
+            try {
+                const mapped = GLib.MappedFile.new(this._shmPath, false);
+                const frameBytes = mapped.get_bytes();
+                if (frameBytes.get_size() >= byteLen)
+                    this._handleFrame(width, height, frameBytes);
+            } catch (mapErr) {
+                console.warn(`[LiveVideoWallpaper] Failed to map frame: ${mapErr.message}`);
+            }
 
-                this._handleFrame(width, height, frameBytes);
-                this._sendCommand({cmd: 'ack'});
-                this._readNextFrame(proc, stdout, cancellable);
-            });
+            this._frameCount++;
+            if (this._frameCount >= GC_INTERVAL_FRAMES) {
+                this._frameCount = 0;
+                System.gc();
+            }
+
+            this._sendCommand({cmd: 'ack'});
+            this._readNextFrame(proc, stdout, cancellable);
         });
     }
 
